@@ -2,27 +2,114 @@ import { file } from "bun";
 import crypto from "crypto";
 import dgram from "dgram";
 import * as bencode from "./bencode";
-import { PROTOCOL_ID, PROTOCOL_STRING } from "./constants";
-import { download } from "./src/download";
+import { BLOCK_SIZE, PROTOCOL_ID, PROTOCOL_STRING } from "./constants";
+import { download, verifyPiece } from "./src/download";
+import * as fs from "node:fs";
+import { Queue } from "./src/queue";
 
 interface IPeer {
     ip: string;
     port: number;
 }
 
+interface IFile {
+    offset: number;
+    size: number;
+    name: string;
+    file: number;
+}
+
+interface IQueueElement {
+    pieceIndex: number;
+    begin: number;
+    length: number;
+}
+
+type BlockKey = string;
+
 
 const torrentFile = file("./test.torrent");
-const bytes = new Uint8Array(await torrentFile.arrayBuffer());
-const decoded = bencode.decode(bytes);
-const infoBytes = bencode.encode(decoded.info);
-const infoHash = crypto.createHash("sha1").update(infoBytes).digest();
 
+const bytes = new Uint8Array(await torrentFile.arrayBuffer());
+export const decoded = bencode.decode(bytes);
+
+console.log(decoded.info["piece length"] * (decoded.info.pieces.length / 20));
+console.log((decoded.info.pieces.length / 20));
+
+export const pieceQueue = new Queue<IQueueElement>();
+export const requestedBlocks = new Set<BlockKey>();
+
+function fillQueue() {
+    const numPieces = decoded.info.pieces.length / 20;
+    const pieceLen = decoded.info["piece length"];
+    const numBlocks = pieceLen / BLOCK_SIZE;
+
+    for (let i = 0; i < numPieces; i++) {
+        for (let j = 0; j < numBlocks; j++) {
+            pieceQueue.push({
+                pieceIndex: i,
+                begin: j * BLOCK_SIZE,
+                length: BLOCK_SIZE,
+            })
+        }
+    }
+}
+
+fillQueue();
+
+interface IBlocksDownloaded {
+    blocks: boolean[],
+    verified: boolean,
+}
+
+// const blocksDownloaded: IBlocksDownloaded = {
+//     blocks: Array(decoded.info["piece length"] / BLOCK_SIZE).fill(false),
+//     verified: false,
+// }
+// export const piecesDownloaded: IBlocksDownloaded[] = Array(decoded.info.pieces.length / 20).fill(blocksDownloaded);
+export const piecesDownloaded: IBlocksDownloaded[] = Array.from({length: decoded.info.pieces.length / 20}, () => ({
+    blocks: Array(decoded.info["piece length"] / BLOCK_SIZE).fill(false),
+    verified: false,
+}));
+// console.log(piecesArray);
+// export const isDone = piecesBoolArray.every(block => block.every(i => i));
+const files: IFile[] = []
+const torrentFiles = decoded.info.files;
+let offset = 0;
+
+for (let i = 0; i < torrentFiles.length; i++) {
+    let fd: number;
+    const filePath = `./src/downloads/${torrentFiles[i].path[0]}`;
+
+    try {
+        fd = fs.openSync(filePath, "r+");
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+        }
+
+        fd = fs.openSync(filePath, "w+");
+    }
+
+    files.push({
+        offset: offset,
+        size: torrentFiles[i].length,
+        name: torrentFiles[i].path[0],
+        file: fd,
+    })
+    offset += torrentFiles[i].length;
+}
+console.log(files);
+
+const infoBytes = bencode.encode(decoded.info);
+// console.log("Info:", decoded.info);
+const infoHash = crypto.createHash("sha1").update(infoBytes).digest();
 
 const decodedAnnounceUrl = new URL(decoded.announce);
 // console.log(decoded);
 const decodedAnnounceUrlList: URL[] = decoded["announce-list"].flat().map((prev: string) => new URL(prev));
 const announceUrlList: URL[] = [decodedAnnounceUrl, ...decodedAnnounceUrlList];
-console.log(announceUrlList);
+// console.log(announceUrlList);
 
 
 const PORT = 41234;
@@ -30,17 +117,30 @@ let transactionId: number;
 const key = crypto.randomBytes(4).readUInt32BE(0);
 let connectionId: bigint;
 
+const genPeerId = () => {
+    const prefix = "-CM1000-";
+    const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+    let id = prefix;
+    for (let i = 0; i < 12; i++) {
+        id += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return id;
+}
+
+const peerId = Buffer.from(genPeerId());
+
 export function genHandshakeRequest() {
     const bufLen = 49 + PROTOCOL_STRING.length;
     const buf = Buffer.alloc(bufLen);
-    const peerId = crypto.randomBytes(20);
-    
+    // const peerId = crypto.randomBytes(20);
+
     buf.writeUInt8(PROTOCOL_STRING.length, 0); // 1 byte
     buf.write(PROTOCOL_STRING, 1); // 19 bytes
     // reserved bytes - 8 bytes
     infoHash.copy(buf, 28);
     peerId.copy(buf, 48);
-    
+
     return buf;
 }
 
@@ -54,20 +154,6 @@ function genConnectionRequest(tId: number) {
 
 function genAnnounceRequest() {
     // console.log(infoHash);
-
-
-    const genPeerId = () => {
-        const prefix = "-CM1000-";
-        const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-
-        let id = prefix;
-        for (let i = 0; i < 12; i++) {
-            id += chars[Math.floor(Math.random() * chars.length)];
-        }
-        return id;
-    }
-
-    const peerId = Buffer.from(genPeerId());
 
     const left: bigint = BigInt(decoded.info.files.reduce((sum: any, file: any) => sum + file.length, 0));
     console.log("Left: ", left);
@@ -144,12 +230,12 @@ server.on('message', (msg, rinfo) => {
             }
 
             console.log(peers);
-            if(peers.length > 0){
+            if (peers.length > 0) {
                 peers.map((peer) => {
-                    download(peer);
+                    download(files, peer);
                 })
             }
-            
+
             break;
     }
 });
@@ -179,3 +265,7 @@ const findingUrlInterval = setInterval(() => {
         console.log("Invalid announce url, trying next...");
     }
 }, 1000)
+
+
+
+// verifyPiece(13, files);
