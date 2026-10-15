@@ -30,7 +30,7 @@ interface IInFlightStatus {
 
 type BlockKey = string;
 
-const peerSet = new Set<IPeer>();
+const peerMap = new Map<IPeer, IQueueElement[]>();
 const verifyingPieces = new Set<number>();
 
 export function download(files: IFile[], peer: IPeer) {
@@ -43,19 +43,26 @@ export function download(files: IFile[], peer: IPeer) {
 
     socket.connect(peer.port, peer.ip, () => {
         console.log("Established connection with:", peer.ip);
-        peerSet.add(peer);
+        peerMap.set(peer, []);
         socket.write(genHandshakeRequest());
     })
 
-    socket.on("close", () => {
+    socket.on("close", (err) => {
+        console.log("Socket closed. Had error:", err);
         console.log(`socket conn closing with peer:`, peer);
-        peerSet.delete(peer);
-        if (peerSet.size === 0) {
+        peerMap.get(peer)?.map((b) => pieceQueue.push(b));
+        peerMap.delete(peer);
+        if (peerMap.size === 0) {
+            console.log("Everyone disconnected.");
             files.map((f) => {
                 fs.closeSync(f.file);
             })
         }
     })
+
+    socket.on("end", () => {
+        console.log("Remote peer sent FIN (readable side ended).");
+    });
 
     onWholeMsg(socket, (msg: Buffer) => msgHandler(msg, socket, pieceQueue, presentPieces, requestedBlocks, files));
 }
@@ -100,9 +107,16 @@ function msgHandler(msg: Buffer, socket: Socket, pieceQueue: Queue<IQueueElement
 
         console.log("message Id:", m.id, m.payload);
 
+        if (m.id === 1) unchokeHandler(pieceQueue, presentPieces, socket, requestedBlocks);
         if (m.id === 5 && Buffer.isBuffer(m.payload)) bitfieldHandler(m.payload, pieceQueue, socket, presentPieces, requestedBlocks);
         if (m.id === 7 && Buffer.isBuffer(m.payload)) pieceHandler(m.payload, pieceQueue, socket, presentPieces, requestedBlocks, files);
     }
+}
+
+function unchokeHandler(pieceQueue: Queue<IQueueElement>, presentPieces: number[], socket: Socket, requestedBlocks: Set<BlockKey>) {
+    console.log("Unchoked, present pieces: ", presentPieces);
+
+    requestPiece(pieceQueue, presentPieces, socket, requestedBlocks);
 }
 
 function bitfieldHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, socket: Socket, presentPieces: number[], requestedBlocks: Set<BlockKey>) {
@@ -110,7 +124,7 @@ function bitfieldHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, sock
 
     for (let i = 0; i < payload.length; i++) {
         const byte = payload.readUInt8(i);
-        for (let j = 0; j < 8 && i * 8 + j < numPieces; j++) {
+        for (let j = 0; j < 8 && ((i * 8) + j) < numPieces; j++) {
             const bitVal = byte >> (7 - j) & 1;
             presentPieces.push(bitVal);
         }
@@ -119,7 +133,7 @@ function bitfieldHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, sock
     console.log(presentPieces.length);
     console.log(presentPieces);
 
-    requestPiece(pieceQueue, presentPieces, socket, requestedBlocks);
+    // requestPiece(pieceQueue, presentPieces, socket, requestedBlocks);
 }
 
 function requestPiece(pieceQueue: Queue<IQueueElement>, presentPieces: number[], socket: Socket, requestedBlocks: Set<BlockKey>) {
@@ -179,15 +193,22 @@ function pieceHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, socket:
                     piecesDownloaded[pieceIndex].blocks[begin / BLOCK_SIZE] = true;
 
                     console.log("Here", pieceIndex, piecesDownloaded[pieceIndex].verified);
-                    
-                    const allBlockArrived = () => {
-                        if(pieceIndex < numPieces - 1){
-                            return piecesDownloaded[pieceIndex].blocks.every((i) => i); 
+
+                    const remaining = totalLength - pieceIndex * pieceLen;
+                    const expectedBlocks = Math.ceil(
+                        Math.min(pieceLen, remaining) / BLOCK_SIZE
+                    );
+
+                    // console.log({ remaining, expectedBlocks });
+
+                    function allBlockArrived() {
+                        if (pieceIndex < (numPieces - 1)) {
+                            return piecesDownloaded[pieceIndex].blocks.every((i) => i);
                         }
-                        const filledBlocks = Math.floor((totalLength - pieceIndex*pieceLen)/BLOCK_SIZE);
+                        const filledBlocks = Math.ceil((totalLength - pieceIndex * pieceLen) / BLOCK_SIZE);
                         let res = true;
-                        for(let i = 0; i<filledBlocks; i++){
-                            if(piecesDownloaded[pieceIndex].blocks[i] !== true){
+                        for (let i = 0; i < filledBlocks; i++) {
+                            if (piecesDownloaded[pieceIndex].blocks[i] !== true) {
                                 res = false;
                             }
                         }
@@ -197,7 +218,7 @@ function pieceHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, socket:
                     if (
                         !piecesDownloaded[pieceIndex].verified && !verifyingPieces.has(pieceIndex)
                     ) {
-                        if(!allBlockArrived) return;
+                        if (!allBlockArrived()) return;
                         console.log("Here veryfying:", pieceIndex);
                         verifyingPieces.add(pieceIndex);
                         verifyPiece(pieceIndex, files);
@@ -217,10 +238,10 @@ function pieceHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, socket:
     //     socket.end();
     // }
 
-    if (requestedBlocks.size === 0) {
-        console.log("No piece in flight...");
-        socket.end();
-    }
+    // if (requestedBlocks.size === 0) {
+    //     console.log("No piece in flight...");
+    //     socket.end();
+    // }
 }
 
 export function verifyPiece(pieceIndex: number, files: IFile[]) {
@@ -261,6 +282,15 @@ export function verifyPiece(pieceIndex: number, files: IFile[]) {
                         console.error(err);
                         return;
                     }
+
+                    // console.log({
+                    //     pieceIndex,
+                    //     toCopyLen,
+                    //     bytesRead,
+                    //     expectedLength,
+                    //     actualBytesReadBefore: actualBytesRead,
+                    // });
+
                     buf.copy(pieceBuffer, bufferOffset);
                     actualBytesRead += bytesRead;
 

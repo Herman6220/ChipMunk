@@ -5,6 +5,7 @@ import * as bencode from "./bencode";
 import { BLOCK_SIZE, PROTOCOL_ID, PROTOCOL_STRING } from "./constants";
 import { download, verifyPiece } from "./src/download";
 import * as fs from "node:fs";
+import {mkdir} from "node:fs/promises";
 import { Queue } from "./src/queue";
 
 interface IPeer {
@@ -25,13 +26,19 @@ interface IQueueElement {
     length: number;
 }
 
+interface IBlocksDownloaded {
+    blocks: boolean[],
+    verified: boolean,
+}
+
 type BlockKey = string;
 
-
-const torrentFile = file("./test.torrent");
+const torrentFile = file("./test-folder.torrent");
 
 const bytes = new Uint8Array(await torrentFile.arrayBuffer());
 export const decoded = bencode.decode(bytes);
+
+console.log(decoded);
 
 console.log(decoded.info["piece length"] * (decoded.info.pieces.length / 20));
 console.log((decoded.info.pieces.length / 20));
@@ -39,17 +46,87 @@ console.log((decoded.info.pieces.length / 20));
 export const pieceQueue = new Queue<IQueueElement>();
 export const requestedBlocks = new Set<BlockKey>();
 
+const files: IFile[] = [];
+
+async function openFiles() {
+    let torrentFiles = decoded.info.files;
+    console.log(torrentFiles);
+
+    if (torrentFiles) {
+        let offset = 0;
+
+        for (let i = 0; i < torrentFiles.length; i++) {
+            let fd: number;
+
+            let fileDir = "./src/downloads/";
+            fileDir += torrentFiles[i].path.slice(0, -1).join("/");
+            
+            await mkdir(fileDir, {recursive: true});
+
+            const filePath = `${fileDir}/${torrentFiles[i].path.at(-1)}`;
+            console.log(filePath);
+
+            try {
+                fd = fs.openSync(filePath, "r+");
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                    throw error;
+                }
+
+                fd = fs.openSync(filePath, "w+");
+            }
+
+            files.push({
+                offset: offset,
+                size: torrentFiles[i].length,
+                name: torrentFiles[i].path[0],
+                file: fd,
+            })
+            offset += torrentFiles[i].length;
+        }
+    } else {
+        const fileName = decoded.info.name;
+        const fileSize = decoded.info.length;
+        const filePath = `./src/downloads/${fileName}`;
+        let fd: number;
+
+        try {
+            fd = fs.openSync(filePath, "r+");
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                throw error;
+            }
+
+            fd = fs.openSync(filePath, "w+");
+        }
+
+        files.push({
+            offset: 0,
+            size: fileSize,
+            name: fileName,
+            file: fd
+        })
+    }
+
+    console.log(files);
+}
+
+await openFiles();
+
 function fillQueue() {
     const numPieces = decoded.info.pieces.length / 20;
     const pieceLen = decoded.info["piece length"];
-    const numBlocks = pieceLen / BLOCK_SIZE;
-
+    const totalLength = files.reduce((sum, file) => sum + file.size, 0);
+    
     for (let i = 0; i < numPieces; i++) {
+        const numBlocks = Math.ceil(Math.min(pieceLen, totalLength - (pieceLen*i)) / BLOCK_SIZE);
         for (let j = 0; j < numBlocks; j++) {
+            const blockLen = Math.min(BLOCK_SIZE, totalLength - (pieceLen*i) - (BLOCK_SIZE*j));
+            // console.log(blockLen);
             pieceQueue.push({
                 pieceIndex: i,
                 begin: j * BLOCK_SIZE,
-                length: BLOCK_SIZE,
+                length: blockLen,
             })
         }
     }
@@ -57,49 +134,13 @@ function fillQueue() {
 
 fillQueue();
 
-interface IBlocksDownloaded {
-    blocks: boolean[],
-    verified: boolean,
-}
+let foundWorkingUrl = false;
+let findingUrlTimeout: NodeJS.Timeout;
 
-// const blocksDownloaded: IBlocksDownloaded = {
-//     blocks: Array(decoded.info["piece length"] / BLOCK_SIZE).fill(false),
-//     verified: false,
-// }
-// export const piecesDownloaded: IBlocksDownloaded[] = Array(decoded.info.pieces.length / 20).fill(blocksDownloaded);
-export const piecesDownloaded: IBlocksDownloaded[] = Array.from({length: decoded.info.pieces.length / 20}, () => ({
+export const piecesDownloaded: IBlocksDownloaded[] = Array.from({ length: decoded.info.pieces.length / 20 }, () => ({
     blocks: Array(decoded.info["piece length"] / BLOCK_SIZE).fill(false),
     verified: false,
 }));
-// console.log(piecesArray);
-// export const isDone = piecesBoolArray.every(block => block.every(i => i));
-const files: IFile[] = []
-const torrentFiles = decoded.info.files;
-let offset = 0;
-
-for (let i = 0; i < torrentFiles.length; i++) {
-    let fd: number;
-    const filePath = `./src/downloads/${torrentFiles[i].path[0]}`;
-
-    try {
-        fd = fs.openSync(filePath, "r+");
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw error;
-        }
-
-        fd = fs.openSync(filePath, "w+");
-    }
-
-    files.push({
-        offset: offset,
-        size: torrentFiles[i].length,
-        name: torrentFiles[i].path[0],
-        file: fd,
-    })
-    offset += torrentFiles[i].length;
-}
-console.log(files);
 
 const infoBytes = bencode.encode(decoded.info);
 // console.log("Info:", decoded.info);
@@ -107,9 +148,20 @@ const infoHash = crypto.createHash("sha1").update(infoBytes).digest();
 
 const decodedAnnounceUrl = new URL(decoded.announce);
 // console.log(decoded);
-const decodedAnnounceUrlList: URL[] = decoded["announce-list"].flat().map((prev: string) => new URL(prev));
+let decodedAnnounceUrlList: URL[] = [];
+
+function makeDecodedAnnounceUrlList(){
+    const announceList = decoded["announce-list"];
+
+    if(announceList){
+        decodedAnnounceUrlList = announceList.flat().map((prev: string) => new URL(prev));
+    }
+}
+
+makeDecodedAnnounceUrlList();
+
 const announceUrlList: URL[] = [decodedAnnounceUrl, ...decodedAnnounceUrlList];
-// console.log(announceUrlList);
+console.log(announceUrlList);
 
 
 const PORT = 41234;
@@ -155,7 +207,7 @@ function genConnectionRequest(tId: number) {
 function genAnnounceRequest() {
     // console.log(infoHash);
 
-    const left: bigint = BigInt(decoded.info.files.reduce((sum: any, file: any) => sum + file.length, 0));
+    const left = BigInt(files.reduce((sum, file) => sum + file.size, 0));
     console.log("Left: ", left);
 
     const buf = Buffer.alloc(98);
@@ -185,7 +237,11 @@ server.on('error', (err) => {
 });
 
 server.on('message', (msg, rinfo) => {
-    clearInterval(findingUrlInterval);
+    // clearInterval(findingUrlInterval);
+    if(findingUrlTimeout){
+        clearTimeout(findingUrlTimeout);
+    }
+    foundWorkingUrl = true;
     console.log(`Found working url: ${currentAnnounceUrl}`);
     console.log(`server got: ${msg} of length ${msg.length} from ${rinfo.address}:${rinfo.port}`);
 
@@ -248,24 +304,76 @@ server.on('listening', () => {
 let currentAnnounceUrlIndex = -1;
 let currentAnnounceUrl: URL;
 
-const findingUrlInterval = setInterval(() => {
+function encodeBuffer(buffer: Buffer): string {
+  return Array.from(buffer)
+    .map((byte) => `%${byte.toString(16).padStart(2, "0")}`)
+    .join("");
+}
+
+async function handleHttpUrl(httpUrl: URL){
+    try {
+        const left = files.reduce((sum, file) => sum + file.size, 0);
+        console.log("Files:", files);
+        console.log("Left:", left);
+        console.log("infoHash:", infoHash);
+        const fullAnnounceUrl = `${httpUrl}?info_hash=${encodeBuffer(infoHash)}&peer_id=${peerId}&port=${PORT}&uploaded=0&downloaded=0&left=${left}`;
+        const res = await fetch(fullAnnounceUrl);
+    
+        if(!res.ok){
+            console.log("Some error occurred:", res.status);
+        }
+        
+        console.log(res);
+        const data = await res.arrayBuffer();
+        
+        const dataBuf = new Uint8Array(data);
+
+        const decodedResp = bencode.decode(dataBuf);
+
+        if(decodedResp.peers){
+            decodedResp.peers.map((peer: any) => download(files, {
+                ip: peer.ip, 
+                port: peer.port
+            }));
+            // clearInterval(findingUrlInterval);
+            if(findingUrlTimeout){
+                clearTimeout(findingUrlTimeout);
+            }
+            foundWorkingUrl = true;
+        }
+    
+    } catch (error) {
+        console.log("Some unknown error occurred:", error);
+    }
+}
+
+async function findingUrlInterval(){
     currentAnnounceUrl = announceUrlList[++currentAnnounceUrlIndex];
     if (currentAnnounceUrl) {
-        transactionId = crypto.randomBytes(4).readUInt32BE(0);
-        server.send(genConnectionRequest(transactionId), parseInt(currentAnnounceUrl.port), currentAnnounceUrl.hostname, () => {
-            console.log("Sent connection request.");
-            console.log(currentAnnounceUrl.hostname);
-            console.log(currentAnnounceUrl.port);
-        })
+        if(currentAnnounceUrl.protocol === "udp:"){
+            transactionId = crypto.randomBytes(4).readUInt32BE(0);
+            server.send(genConnectionRequest(transactionId), parseInt(currentAnnounceUrl.port), currentAnnounceUrl.hostname, () => {
+                console.log("Sent connection request.");
+                console.log(currentAnnounceUrl.hostname);
+                console.log(currentAnnounceUrl.port);
+            })
+        }else if(currentAnnounceUrl.protocol === "http:" || currentAnnounceUrl.protocol === "https:"){
+            await handleHttpUrl(currentAnnounceUrl);
+        }
     } else if (currentAnnounceUrlIndex >= announceUrlList.length) {
-        clearInterval(findingUrlInterval);
+        
         console.log("No working URL");
         return;
     } else {
         console.log("Invalid announce url, trying next...");
     }
-}, 1000)
 
+    if(!foundWorkingUrl){
+        findingUrlTimeout = setTimeout(findingUrlInterval, 2000);
+    }
+}
+
+findingUrlInterval();
 
 
 // verifyPiece(13, files);
