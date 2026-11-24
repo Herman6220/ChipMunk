@@ -33,6 +33,12 @@ interface IBlocksDownloaded {
 
 type BlockKey = string;
 
+const magnetLink = "magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056&dn=Cosmos+Laundromat&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.coppersurfer.tk%3A6969&tr=udp%3A%2F%2Ftracker.empire-js.us%3A1337&tr=udp%3A%2F%2Ftracker.leechers-paradise.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=wss%3A%2F%2Ftracker.btorrent.xyz&tr=wss%3A%2F%2Ftracker.fastcast.nz&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fcosmos-laundromat.torrent";
+
+const magnetLinkUrl = new URL(magnetLink);
+
+console.log(magnetLinkUrl);
+
 const torrentFile = file("./test-folder.torrent");
 
 const bytes = new Uint8Array(await torrentFile.arrayBuffer());
@@ -50,7 +56,7 @@ const files: IFile[] = [];
 
 async function openFiles() {
     let torrentFiles = decoded.info.files;
-    console.log(torrentFiles);
+    // console.log(torrentFiles);
 
     if (torrentFiles) {
         let offset = 0;
@@ -64,7 +70,7 @@ async function openFiles() {
             await mkdir(fileDir, {recursive: true});
 
             const filePath = `${fileDir}/${torrentFiles[i].path.at(-1)}`;
-            console.log(filePath);
+            console.log("filepath", filePath);
 
             try {
                 fd = fs.openSync(filePath, "r+");
@@ -190,6 +196,8 @@ export function genHandshakeRequest() {
     buf.writeUInt8(PROTOCOL_STRING.length, 0); // 1 byte
     buf.write(PROTOCOL_STRING, 1); // 19 bytes
     // reserved bytes - 8 bytes
+    // setting reserved[5] - to support extension 
+    buf[25] = 1;
     infoHash.copy(buf, 28);
     peerId.copy(buf, 48);
 
@@ -377,3 +385,7 @@ findingUrlInterval();
 
 
 // verifyPiece(13, files);
+
+
+
+// magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056&dn=Cosmos+Laundromat&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.coppersurfer.tk%3A6969&tr=udp%3A%2F%2Ftracker.empire-js.us%3A1337&tr=udp%3A%2F%2Ftracker.leechers-paradise.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=wss%3A%2F%2Ftracker.btorrent.xyz&tr=wss%3A%2F%2Ftracker.fastcast.nz&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fcosmos-laundromat.torrent

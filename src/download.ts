@@ -1,7 +1,7 @@
 import net, { Socket } from "net";
-import { decoded, genHandshakeRequest, pieceQueue, piecesDownloaded, requestedBlocks } from "..";
+import { decoded, genHandshakeRequest, pieceQueue, piecesDownloaded, requestedBlocks } from "../index";
 import { BLOCK_SIZE, PROTOCOL_STRING } from "../constants";
-import { parseMsg, genInterseted, genRequested } from "./message";
+import { parseMsg, genInterested, genRequested } from "./message";
 import { Queue } from "./queue";
 import * as fs from "node:fs";
 import crypto from "crypto";
@@ -24,13 +24,10 @@ interface IFile {
     file: number;
 }
 
-interface IInFlightStatus {
-    pieceInFlight: IQueueElement | null;
-}
-
 type BlockKey = string;
 
-const peerMap = new Map<IPeer, IQueueElement[]>();
+const socketMap = new Map<Socket, IQueueElement[]>();
+
 const verifyingPieces = new Set<number>();
 
 export function download(files: IFile[], peer: IPeer) {
@@ -43,17 +40,16 @@ export function download(files: IFile[], peer: IPeer) {
 
     socket.connect(peer.port, peer.ip, () => {
         console.log("Established connection with:", peer.ip);
-        peerMap.set(peer, []);
+        socketMap.set(socket, []);
         socket.write(genHandshakeRequest());
     })
 
     socket.on("close", (err) => {
-        console.log("Socket closed. Had error:", err);
-        console.log(`socket conn closing with peer:`, peer);
-        peerMap.get(peer)?.map((b) => pieceQueue.push(b));
-        peerMap.delete(peer);
-        if (peerMap.size === 0) {
-            console.log("Everyone disconnected.");
+        console.log(`socket conn closing with peer:`,err, peer);
+        socketMap.get(socket)?.map((b) => pieceQueue.push(b));
+        socketMap.delete(socket);
+        if (socketMap.size === 0) {
+            console.log("Everyone disconnected, closing files.");
             files.map((f) => {
                 fs.closeSync(f.file);
             })
@@ -100,7 +96,7 @@ function onWholeMsg(socket: Socket, callback: (msg: Buffer) => void) {
 
 function msgHandler(msg: Buffer, socket: Socket, pieceQueue: Queue<IQueueElement>, presentPieces: number[], requestedBlocks: Set<BlockKey>, files: IFile[]) {
     if (isHandshake(msg)) {
-        socket.write(genInterseted());
+        socket.write(genInterested());
         console.log("Sent Interested.");
     } else {
         const m = parseMsg(msg);
@@ -167,7 +163,6 @@ function pieceHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, socket:
     const totalLength = files.reduce((sum, file) => sum + file.size, 0);
     const numPieces = (decoded.info.pieces.length / 20);
     const pieceLen = decoded.info["piece length"];
-
 
     console.log("Block arrived:", pieceIndex, begin, block);
     // inFlightStatus.pieceInFlight = null;
@@ -276,20 +271,10 @@ export function verifyPiece(pieceIndex: number, files: IFile[]) {
                 // console.log("Here", files[i].name, files[i].size, fileStart, bytesCopied, toCopyLen, pieceStart - fileStart, fileEnd);
 
                 fs.read(files[i].file, buf, 0, toCopyLen, pieceStart - fileStart, (err, bytesRead) => {
-                    // console.log("buf:",buf);
-                    // pieceBuffer = Buffer.concat([pieceBuffer, buf]);
                     if (err) {
                         console.error(err);
                         return;
                     }
-
-                    // console.log({
-                    //     pieceIndex,
-                    //     toCopyLen,
-                    //     bytesRead,
-                    //     expectedLength,
-                    //     actualBytesReadBefore: actualBytesRead,
-                    // });
 
                     buf.copy(pieceBuffer, bufferOffset);
                     actualBytesRead += bytesRead;
@@ -306,6 +291,17 @@ export function verifyPiece(pieceIndex: number, files: IFile[]) {
                             piecesDownloaded[pieceIndex].verified = true;
                             console.log(`Piece ${pieceIndex} verified.`);
                             verifyingPieces.delete(pieceIndex);
+
+                            const isDone = piecesDownloaded.every((p) => p.verified);
+
+                            if(isDone){
+                                console.log("All pieces arrived and verified, all socket conn ending...");
+                                // socketMap.keys().map((k) => k.end());
+
+                                for(const s of socketMap.keys()){
+                                    s.end();
+                                }   
+                            }
                             return;
                         }
 
@@ -333,3 +329,5 @@ export function verifyPiece(pieceIndex: number, files: IFile[]) {
         }
     }
 }
+
+
