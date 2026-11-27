@@ -1,10 +1,17 @@
 import net, { Socket } from "net";
-import { decoded, genHandshakeRequest, pieceQueue, piecesDownloaded, requestedBlocks } from "../index";
-import { BLOCK_SIZE, PROTOCOL_STRING } from "../constants";
-import { parseMsg, genInterested, genRequested } from "./message";
+import {
+    files,
+    fillQueue,
+    // decoded,
+    genHandshakeRequest, infoHash, initializePiecesDownloaded, openFiles, pieceQueue, piecesDownloaded, requestedBlocks
+} from "../index";
+import { BLOCK_SIZE, MAX_MESSAGE_SIZE, METADATA_PIECE_SIZE, PROTOCOL_STRING } from "../constants";
+import { parseMsg, genInterested, genRequested, genExtendedHandshake, genMetadataRequest } from "./message";
 import { Queue } from "./queue";
 import * as fs from "node:fs";
 import crypto from "crypto";
+import { mkdir } from "node:fs/promises";
+import * as bencode from "../bencode";
 
 interface IPeer {
     ip: string;
@@ -17,6 +24,11 @@ interface IQueueElement {
     length: number;
 }
 
+interface SocketProperties {
+    piecesRequestedFromPeer: IQueueElement[];
+    utMetadataId: number | null;
+}
+
 interface IFile {
     offset: number;
     size: number;
@@ -26,11 +38,27 @@ interface IFile {
 
 type BlockKey = string;
 
-const socketMap = new Map<Socket, IQueueElement[]>();
+const socketMap = new Map<Socket, SocketProperties>();
 
 const verifyingPieces = new Set<number>();
 
-export function download(files: IFile[], peer: IPeer) {
+let metadata: any = null;
+const metadataPieceQueue = new Queue<number>();
+let metadataPieces: Buffer[] = [];
+
+function allMetadataPiecesArrived() {
+    return metadataPieces.length > 0 && metadataPieces.every((p) => Buffer.isBuffer(p));
+}
+
+export async function download(torrent: URL | bencode.decodedOutput, peer: IPeer) {
+    if(!torrent){
+        throw new Error("No torrent file or magnet link provided.");
+    }
+    
+    if(!(torrent instanceof URL)){
+        metadata = torrent.output;
+    }
+
     const socket = new net.Socket();
     const presentPieces: number[] = [];
 
@@ -40,13 +68,16 @@ export function download(files: IFile[], peer: IPeer) {
 
     socket.connect(peer.port, peer.ip, () => {
         console.log("Established connection with:", peer.ip);
-        socketMap.set(socket, []);
+        socketMap.set(socket, {
+            piecesRequestedFromPeer: [],
+            utMetadataId: null
+        });
         socket.write(genHandshakeRequest());
     })
 
     socket.on("close", (err) => {
-        console.log(`socket conn closing with peer:`,err, peer);
-        socketMap.get(socket)?.map((b) => pieceQueue.push(b));
+        // console.log(`socket conn closing with peer:`, err, peer);
+        socketMap.get(socket)?.piecesRequestedFromPeer.map((b) => pieceQueue.push(b));
         socketMap.delete(socket);
         if (socketMap.size === 0) {
             console.log("Everyone disconnected, closing files.");
@@ -57,12 +88,11 @@ export function download(files: IFile[], peer: IPeer) {
     })
 
     socket.on("end", () => {
-        console.log("Remote peer sent FIN (readable side ended).");
+        // console.log("Remote peer sent FIN (readable side ended).");
     });
 
-    onWholeMsg(socket, (msg: Buffer) => msgHandler(msg, socket, pieceQueue, presentPieces, requestedBlocks, files));
+    onWholeMsg(socket, (msg: Buffer) => msgHandler(msg, socket, pieceQueue, presentPieces, requestedBlocks, files, peer));
 }
-
 
 function isHandshake(handshake: Buffer) {
     // console.log("protocolStr: ",msg.toString("utf-8", 1, 1+PROTOCOL_STRING.length) === PROTOCOL_STRING);
@@ -84,9 +114,15 @@ function onWholeMsg(socket: Socket, callback: (msg: Buffer) => void) {
         }
 
         const msgLen = () => handshake ? savedBuf.readUInt8(0) + 49 : savedBuf.readUInt32BE(0) + 4;
-        savedBuf = Buffer.concat([savedBuf, recvBuf]);
 
+        
+        savedBuf = Buffer.concat([savedBuf, recvBuf]);
+        
         while (savedBuf.length >= 4 && savedBuf.length >= msgLen()) {
+            if (msgLen() > MAX_MESSAGE_SIZE) {
+                socket.destroy();
+                return;
+            }
             callback(savedBuf.subarray(0, msgLen()));
             savedBuf = savedBuf.subarray(msgLen());
             handshake = false;
@@ -94,18 +130,136 @@ function onWholeMsg(socket: Socket, callback: (msg: Buffer) => void) {
     })
 }
 
-function msgHandler(msg: Buffer, socket: Socket, pieceQueue: Queue<IQueueElement>, presentPieces: number[], requestedBlocks: Set<BlockKey>, files: IFile[]) {
+function isExtensionSupported(msg: Buffer): Boolean {
+    return (msg[25] & 0x10) !== 0;
+}
+
+function msgHandler(msg: Buffer, socket: Socket, pieceQueue: Queue<IQueueElement>, presentPieces: number[], requestedBlocks: Set<BlockKey>, files: IFile[], peer: IPeer) {
     if (isHandshake(msg)) {
-        socket.write(genInterested());
-        console.log("Sent Interested.");
+        if (!metadata && isExtensionSupported(msg)) {
+            console.log("Does support extension, Peer Id:", peer);
+            socket.write(genExtendedHandshake());
+            console.log("Sent extended handshake.");
+        } else if(metadata) {
+            // console.log("Doesn't support extension.");
+            socket.write(genInterested());
+            console.log("Sent Interested to:", socket.remoteAddress);
+        }
     } else {
         const m = parseMsg(msg);
 
-        console.log("message Id:", m.id, m.payload);
+        console.log("message:", m);
 
-        if (m.id === 1) unchokeHandler(pieceQueue, presentPieces, socket, requestedBlocks);
+        if (metadata && m.id === 1) unchokeHandler(pieceQueue, presentPieces, socket, requestedBlocks);
         if (m.id === 5 && Buffer.isBuffer(m.payload)) bitfieldHandler(m.payload, pieceQueue, socket, presentPieces, requestedBlocks);
-        if (m.id === 7 && Buffer.isBuffer(m.payload)) pieceHandler(m.payload, pieceQueue, socket, presentPieces, requestedBlocks, files);
+        if (metadata && m.id === 7 && Buffer.isBuffer(m.payload)) pieceHandler(m.payload, pieceQueue, socket, presentPieces, requestedBlocks, files);
+        if (!metadata && m.id === 20 && m.extensionId !== undefined && Buffer.isBuffer(m.payload)) metadataHandler(m.extensionId, m.payload, socket);
+    }
+}
+
+function requestMetadataPiece(piece: number, extensionId: number, socket: Socket) {
+    socket.write(genMetadataRequest(piece, extensionId));
+
+    console.log(`Sent metadata piece request for piece ${piece} to ${socket.remoteAddress}`);
+}
+
+async function metadataHandler(extensionId: number, payload: Buffer, socket: Socket) {
+    const decodedPayload = bencode.decode(payload);
+    console.log("Metadata:", extensionId, decodedPayload, "by:", socket.remoteAddress);
+
+    switch (extensionId) {
+        case 0:
+            if (metadata) break;
+
+            const peerUtMetadataId = decodedPayload.output.m.ut_metadata;
+            const metadataSize = decodedPayload.output.metadata_size;
+            if (peerUtMetadataId && metadataSize) {
+                const p = socketMap.get(socket);
+                console.log("utmetadataid:", p);
+                if (p) {
+                    p.utMetadataId = peerUtMetadataId;
+
+                    console.log("utmetadataid:", p.utMetadataId);
+                }
+                const numMetadataPieces = Math.ceil(metadataSize / METADATA_PIECE_SIZE);
+                // console.log("total metadata pieces:", numMetadataPieces);
+                if (metadataPieceQueue.empty()) {
+                    for (let i = 0; i < numMetadataPieces; i++) {
+                        metadataPieceQueue.push(i);
+                    }
+                    metadataPieces = Array(numMetadataPieces).fill(null);
+                    const topEl = metadataPieceQueue.pop();
+                    if (topEl !== undefined && topEl !== null) {
+                        requestMetadataPiece(topEl, peerUtMetadataId, socket);
+                    }
+                }
+            }
+
+            break;
+        case 3:
+            if (metadata) break;
+
+            const msgType = decodedPayload.output.msg_type;
+
+            if (!msgType) break;
+
+            if (msgType === 1) {
+                const piece = decodedPayload.output.piece;
+                const bytesRead = decodedPayload.bytesRead;
+
+                console.log(piece, bytesRead, metadataPieces.length);
+
+                if (piece === undefined || bytesRead === undefined || piece >= metadataPieces.length) break;
+                // console.log("msgtype-------------",msgType);
+
+                metadataPieces[piece] = payload.subarray(bytesRead);
+
+                if (allMetadataPiecesArrived()) {
+                    const infoBuf = Buffer.concat([...metadataPieces]);
+
+                    const decodedInfo = bencode.decode(infoBuf).output;
+
+                    console.log(decodedInfo);
+
+                    const decodedInfoHash = crypto.createHash("sha1").update(infoBuf).digest();
+
+                    console.log(infoHash, decodedInfoHash);
+
+                    metadata = {
+                        info: decodedInfo
+                    }
+
+                    initializePiecesDownloaded(metadata);
+                    await openFiles(metadata);
+                    fillQueue(metadata);
+
+                    for (const s of socketMap) {
+                        s[0].write(genInterested());
+                        console.log("Sent Interested to:", s[0].remoteAddress);
+                    }
+
+                    break;
+                } else {
+                    console.log("Not arrived yet");
+                }
+
+                for (const s of socketMap) {
+                    if (metadataPieceQueue.empty()) break;
+
+                    const topEl = metadataPieceQueue.pop();
+
+
+                    const utMetadataId = s[1].utMetadataId;
+                    console.log(topEl, metadataPieceQueue.top(), utMetadataId);
+                    if (topEl && utMetadataId) {
+                        requestMetadataPiece(topEl, utMetadataId, s[0]);
+                    }
+                }
+            }
+
+            break;
+        default:
+            break
     }
 }
 
@@ -116,11 +270,17 @@ function unchokeHandler(pieceQueue: Queue<IQueueElement>, presentPieces: number[
 }
 
 function bitfieldHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, socket: Socket, presentPieces: number[], requestedBlocks: Set<BlockKey>) {
-    const numPieces = decoded.info.pieces.length / 20;
+    // const numPieces = metadata.info.pieces.length / 20;
 
     for (let i = 0; i < payload.length; i++) {
         const byte = payload.readUInt8(i);
-        for (let j = 0; j < 8 && ((i * 8) + j) < numPieces; j++) {
+        for (
+            let j = 0;
+            j < 8
+            // && ((i * 8) + j) < numPieces
+            ;
+            j++
+        ) {
             const bitVal = byte >> (7 - j) & 1;
             presentPieces.push(bitVal);
         }
@@ -161,8 +321,8 @@ function pieceHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, socket:
     const begin = payload.readUInt32BE(4);
     let block = payload.subarray(8);
     const totalLength = files.reduce((sum, file) => sum + file.size, 0);
-    const numPieces = (decoded.info.pieces.length / 20);
-    const pieceLen = decoded.info["piece length"];
+    const numPieces = (metadata.info.pieces.length / 20);
+    const pieceLen = metadata.info["piece length"];
 
     console.log("Block arrived:", pieceIndex, begin, block);
     // inFlightStatus.pieceInFlight = null;
@@ -172,7 +332,7 @@ function pieceHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, socket:
     if (requestedBlocks.has(blockKey)) {
         requestedBlocks.delete(blockKey);
 
-        const fileOffset = decoded.info["piece length"] * pieceIndex + begin;
+        const fileOffset = metadata.info["piece length"] * pieceIndex + begin;
         let currentOffset = fileOffset;
 
         for (let i = 0; i < files.length && block.length > 0; i++) {
@@ -240,7 +400,7 @@ function pieceHandler(payload: Buffer, pieceQueue: Queue<IQueueElement>, socket:
 }
 
 export function verifyPiece(pieceIndex: number, files: IFile[]) {
-    const pieceLen = decoded.info["piece length"];
+    const pieceLen = metadata.info["piece length"];
     const byteOffset = pieceIndex * pieceLen;
     let pieceStart = byteOffset;
     const pieceEnd = byteOffset + pieceLen;
@@ -283,7 +443,7 @@ export function verifyPiece(pieceIndex: number, files: IFile[]) {
                         console.log(pieceBuffer.length);
 
                         const pieceHash = crypto.createHash("sha1").update(pieceBuffer).digest();
-                        const ogPieceHash = Buffer.from(decoded.info.pieces.slice(pieceIndex * 20, pieceIndex * 20 + 20));
+                        const ogPieceHash = Buffer.from(metadata.info.pieces.slice(pieceIndex * 20, pieceIndex * 20 + 20));
 
                         console.log(pieceHash, ogPieceHash);
 
@@ -294,13 +454,13 @@ export function verifyPiece(pieceIndex: number, files: IFile[]) {
 
                             const isDone = piecesDownloaded.every((p) => p.verified);
 
-                            if(isDone){
+                            if (isDone) {
                                 console.log("All pieces arrived and verified, all socket conn ending...");
                                 // socketMap.keys().map((k) => k.end());
 
-                                for(const s of socketMap.keys()){
+                                for (const s of socketMap.keys()) {
                                     s.end();
-                                }   
+                                }
                             }
                             return;
                         }

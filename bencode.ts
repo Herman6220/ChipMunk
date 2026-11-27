@@ -155,8 +155,18 @@ const bdecode = (bytes: Uint8Array, idxObj: IdxObjInterface): any => {
     }
 }
 
-export const decode = (bytes: Uint8Array) => {
-    return bdecode(bytes, { idx: 0 });
+export interface decodedOutput{
+    output: any;
+    bytesRead: number;
+}
+
+export const decode = (bytes: Uint8Array) : decodedOutput => {
+    const idxObj = {idx: 0};
+
+    return {
+        output: bdecode(bytes, idxObj),
+        bytesRead: idxObj.idx,
+    };
 }
 
 // function main() {
